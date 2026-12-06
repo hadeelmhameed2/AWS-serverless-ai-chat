@@ -1,0 +1,27 @@
+# Secrets - never commit these
+.env
+*.env
+secrets.*
+
+# Built Lambda layers (large; rebuild with layers/build_layers.sh)
+*.zip
+layers/build/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Jupyter / Colab
+.ipynb_checkpoints/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Exported chat histories (personal data)
+chat-history-*.txt
+chat-history-*.pdf
