@@ -1,6 +1,13 @@
+"""
+chat_export - POST /export (protected by a Cognito authorizer)
+Builds the signed-in user's full chat history as TXT or PDF, keeps it in S3,
+and returns a short-lived presigned download link.
+
+Security: the user comes ONLY from the Cognito token ("sub"), never from the
+request body, so nobody can export another user's history.
+"""
 import json
 import os
-import re
 from datetime import datetime, timezone
 
 import boto3
@@ -10,22 +17,30 @@ from botocore.config import Config
 table = boto3.resource("dynamodb").Table(os.environ.get("TABLE_NAME", "chat-history"))
 s3 = boto3.client("s3", region_name="us-east-1", config=Config(signature_version="s3v4"))
 BUCKET = os.environ["BUCKET_NAME"]
-URL_EXPIRES_SECONDS = 3600            # download link is valid for 1 hour
+URL_EXPIRES_SECONDS = 300             # download link is valid for 5 minutes
 FONT_DIR = os.environ.get("FONT_DIR", "/opt/fonts")   # fonts come from the pdf-layer
-
-USER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+ALLOWED_ORIGIN = os.environ["ALLOWED_ORIGIN"]         # your Amplify URL, no trailing slash
 SUPPORTED_FORMATS = ("txt", "pdf")
 
 HEADERS = {
     "Content-Type": "application/json",
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Origin": ALLOWED_ORIGIN,
+    "Access-Control-Allow-Headers": "Content-Type,Authorization",
+    "Access-Control-Allow-Methods": "POST,OPTIONS",
+    "Vary": "Origin",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
 }
 
 
 def build_response(status_code, body):
     return {"statusCode": status_code, "headers": HEADERS, "body": json.dumps(body)}
+
+
+def get_user(event):
+    """Return (user_id, display_name) from the verified Cognito token, or (None, None)."""
+    claims = (event.get("requestContext") or {}).get("authorizer", {}).get("claims") or {}
+    return claims.get("sub"), (claims.get("name") or claims.get("email") or "User")
 
 
 def get_full_history(user_id):
@@ -49,10 +64,10 @@ def now_text():
 
 
 # ---------- TXT ----------
-def build_txt(user_id, items):
+def build_txt(user_name, items):
     lines = [
         "Academic Chat - Conversation History",
-        f"User: {user_id}",
+        f"User: {user_name}",
         f"Exported: {now_text()}",
         f"Messages: {len(items)}",
         "=" * 50,
@@ -67,7 +82,7 @@ def build_txt(user_id, items):
 
 
 # ---------- PDF (uses fpdf2 from the pdf-layer) ----------
-def build_pdf(user_id, items):
+def build_pdf(user_name, items):
     from fpdf import FPDF               # imported here so TXT works even without the layer
     from fpdf.enums import XPos, YPos
 
@@ -81,7 +96,7 @@ def build_pdf(user_id, items):
     pdf.set_font("DejaVu", "B", 16)
     pdf.cell(0, 10, "Academic Chat - Conversation History", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_font("DejaVu", "", 10)
-    pdf.cell(0, 6, f"User: {user_id}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.cell(0, 6, f"User: {user_name}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.cell(0, 6, f"Exported: {now_text()}   |   Messages: {len(items)}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.ln(4)
 
@@ -113,7 +128,9 @@ FILE_TYPES = {
 
 
 def lambda_handler(event, context):
-    print("event =", event)
+    user_id, user_name = get_user(event)
+    if not user_id:   # defense in depth: API Gateway should already block this
+        return build_response(401, {"error": "Unauthorized"})
 
     try:
         body = json.loads(event.get("body") or "{}")
@@ -122,44 +139,39 @@ def lambda_handler(event, context):
     if not isinstance(body, dict):
         return build_response(400, {"error": "Request body must be a JSON object"})
 
-    user_id = body.get("user_id")
-    if not isinstance(user_id, str) or not USER_ID_PATTERN.match(user_id):
-        return build_response(400, {"error": "Missing or invalid 'user_id'"})
-
     file_format = str(body.get("format", "txt")).lower()
     if file_format not in SUPPORTED_FORMATS:
         return build_response(400, {"error": "Unsupported format. Use 'txt' or 'pdf'"})
 
-    items = get_full_history(user_id)
-    if not items:
-        return build_response(404, {"error": "No chat history found for this user"})
+    try:
+        items = get_full_history(user_id)
+        if not items:
+            return build_response(404, {"error": "No chat history found"})
 
-    # Build the file and save it in S3 (all files are kept for future use)
-    file_type = FILE_TYPES[file_format]
-    content = file_type["builder"](user_id, items)
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    file_name = f"chat-history-{timestamp}.{file_format}"
-    file_key = f"exports/{user_id}/{file_name}"
+        # Build the file and keep it in S3 (all files are kept for future use)
+        file_type = FILE_TYPES[file_format]
+        content = file_type["builder"](user_name, items)
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        file_name = f"chat-history-{timestamp}.{file_format}"
+        file_key = f"exports/{user_id}/{file_name}"
 
-    s3.put_object(
-        Bucket=BUCKET,
-        Key=file_key,
-        Body=content,
-        ContentType=file_type["content_type"],
-        ContentDisposition=f'attachment; filename="{file_name}"',
-    )
+        s3.put_object(
+            Bucket=BUCKET,
+            Key=file_key,
+            Body=content,
+            ContentType=file_type["content_type"],
+            ContentDisposition=f'attachment; filename="{file_name}"',
+        )
 
-    # Temporary private download link
-    download_url = s3.generate_presigned_url(
-        "get_object",
-        Params={"Bucket": BUCKET, "Key": file_key},
-        ExpiresIn=URL_EXPIRES_SECONDS,
-    )
-    print(f"Exported {len(items)} messages as {file_format.upper()} to s3://{BUCKET}/{file_key}")
+        # Short-lived private download link
+        download_url = s3.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": BUCKET, "Key": file_key},
+            ExpiresIn=URL_EXPIRES_SECONDS,
+        )
+    except Exception as e:
+        print("Export error:", type(e).__name__)
+        return build_response(500, {"error": "Could not create the file"})
 
-    return build_response(200, {
-        "download_url": download_url,
-        "file_key": file_key,
-        "format": file_format,
-        "messages": len(items),
-    })
+    print(f"export: user={user_id} format={file_format} messages={len(items)}")
+    return build_response(200, {"download_url": download_url, "format": file_format, "messages": len(items)})
